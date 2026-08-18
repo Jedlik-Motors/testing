@@ -47,7 +47,7 @@ int SIGN_C = +1;         // A counts DOWN while C counts DOWN
 int STEP_SIGN_B = -1;    // which way posB moves for a POSITIVE step command
 int STEP_SIGN_C = +1;
 
-float GAIN     = 7.0f;   // lower if it oscillates, raise if it crawls
+float GAIN     = 1.0f;   // lower if it oscillates, raise if it crawls
 long  TOL      = 20;     // counts - close enough, stops hunting (~1.8 deg)
 long  MAX_STEP = 80;     // biggest correction burst per loop pass
 
