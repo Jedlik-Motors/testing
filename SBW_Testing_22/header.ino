@@ -31,27 +31,51 @@ long encC = 0;
 
 // ============ CLOSED LOOP - MEASURED ON YOUR RIG ============
 // All three encoders are 4000 counts/rev.
-// A = 13500 counts (3.375 rev) gave B = +4000 and C = -4000 (1 rev each).
+// A = -13500 (3.375 rev) gave B = +4000 and C = -4000 (1 rev each).
 // So the wheel turns 4000/13500 = 0.2963 rev per steering rev.
+//
+// ANY motor can be the master. sysPos is always kept in STEERING counts:
+//   A master -> sysPos = posA
+//   B master -> sysPos = posB / (RATIO * SIGN_B)     <-- divide by 0.2963
+//   C master -> sysPos = posC / (RATIO * SIGN_C)
 
 float RATIO = 0.2963f;   // wheel revs per steering rev - RAISE for sharper steering
 
 int SIGN_B = -1;         // A counts DOWN while B counts UP
 int SIGN_C = +1;         // A counts DOWN while C counts DOWN
 
-int STEP_SIGN_B = -1;    // which way posB moves for a POSITIVE step command
+// Which way each encoder moves for a POSITIVE step command on that motor.
+// B and C are confirmed. If motor A RUNS AWAY instead of following, flip A.
+int STEP_SIGN_A = +1;
+int STEP_SIGN_B = -1;
 int STEP_SIGN_C = +1;
 
 float GAIN     = 1.0f;   // lower if it oscillates, raise if it crawls
-long  TOL      = 20;     // counts - close enough, stops hunting (~1.8 deg)
-long  MAX_STEP = 80;     // biggest correction burst per loop pass
+
+long  TOL      = 20;     // counts - close enough for the WHEELS (~1.8 deg)
+long  TOL_A    = 67;     // steering needs 3.375x the counts, so 3.375x the tolerance
+
+long  MAX_STEP   = 80;   // biggest wheel correction per loop pass
+long  MAX_STEP_A = 200;  // steering moves 3.375x further, so it needs more
+
+// How much a motor must move ON ITS OWN before it is treated as the master.
+// Raise it if a slave grabs mastership by itself, lower it if hand-turning
+// a wheel is ignored.
+const long MASTER_DEADBAND = 8;
 
 // true positions, counted from the encoders every pass
 long posA = 0, posB = 0, posC = 0;
 long lastRawA = 0, lastRawB = 0, lastRawC = 0;
 
-// where each wheel SHOULD be, in its own encoder counts
-long targetB = 0, targetC = 0;
+// where each motor SHOULD be, in its own encoder counts
+long targetA = 0, targetB = 0, targetC = 0;
+
+// the one shared position, always in STEERING counts
+float sysPos = 0;
+
+// what we commanded last pass - a motor that moved with a ZERO command
+// is one somebody turned by hand
+long lastCmdA = 0, lastCmdB = 0, lastCmdC = 0;
 
 // ================= MOTOR PINS =================
 // Motor 1
@@ -99,6 +123,8 @@ void TIM8_PWM_Init();
 void driveMotor(char motor, long steps);
 void driveMotorsSimultaneously(char m1, char m2, long s1, long s2);
 void allEnablesHigh();
+
+bool DRIVE_A = false;    // steering is a hand input, not an actuator
 
 // ================= FUNCTION DEFINITIONS =================
 void maininit(){
@@ -204,7 +230,10 @@ void maininit(){
   __HAL_TIM_SET_COUNTER(&htim5, 0);
   lastRawA = lastRawB = lastRawC = 0;
   posA = posB = posC = 0;
-  targetB = targetC = 0;
+  targetA = targetB = targetC = 0;
+  sysPos = 0;
+  lastCmdA = lastCmdB = lastCmdC = 0;
+  currentState = IDLE;
 
   // Reset encoders if needed
   encA = 0;
@@ -219,7 +248,7 @@ void allEnablesHigh() {
   digitalWrite(ENA3_PIN, HIGH);
 }
 
-// ================= CLOSED LOOP =================
+// ================= CLOSED LOOP - ANY MOTOR CAN BE MASTER =================
 void enable(long cA,long cB,long cC) {
 
   // ---- 1. TRUE POSITIONS - read every pass, never discarded ----
@@ -232,43 +261,93 @@ void enable(long cA,long cB,long cC) {
 
   long dC = cC - lastRawC;  posC += dC;  lastRawC = cC;
 
-  // ---- 2. TARGETS - all encoders are 4000 CPR, so this is a pure ratio ----
-  targetB = (long)(posA * RATIO * (float)SIGN_B);
-  targetC = (long)(posA * RATIO * (float)SIGN_C);
+  // ---- 2. WHO IS THE MASTER? ----
+  // A motor only qualifies if it MOVED while we did NOT command it,
+  // which means a hand turned it.
+  bool freeA = (lastCmdA == 0) && (labs(dA) > MASTER_DEADBAND);
+  bool freeB = (lastCmdB == 0) && (labs(dB) > MASTER_DEADBAND);
+  bool freeC = (lastCmdC == 0) && (labs(dC) > MASTER_DEADBAND);
 
-  // ---- 3. ERROR -> CORRECTION ----
-  // This is the closed loop. Lost pulses stay in the error and get
-  // sent again next pass, so the wheel always catches up.
+  if (currentState == IDLE) {
+    if (freeA || freeB || freeC) {
+      long mA = freeA ? labs(dA) : 0;
+      long mB = freeB ? labs(dB) : 0;
+      long mC = freeC ? labs(dC) : 0;
+
+      if      (mA >= mB && mA >= mC) currentState = FOLLOWING_A;
+      else if (mB >= mC)             currentState = FOLLOWING_B;
+      else                           currentState = FOLLOWING_C;
+
+      lastChangeTime = millis();
+    }
+  } else {
+    // ONLY the master keeps itself alive. A slave being corrected must
+    // never refresh this, or the master can never be handed over.
+    if ((currentState == FOLLOWING_A && labs(dA) > MASTER_DEADBAND) ||
+        (currentState == FOLLOWING_B && labs(dB) > MASTER_DEADBAND) ||
+        (currentState == FOLLOWING_C && labs(dC) > MASTER_DEADBAND)) {
+      lastChangeTime = millis();
+    }
+  }
+
+  // ---- 3. ONE SHARED POSITION, ALWAYS IN STEERING COUNTS ----
+  // Only the master writes it. In IDLE it is frozen, so nothing jumps.
+  if      (currentState == FOLLOWING_A) sysPos = (float)posA;
+  else if (currentState == FOLLOWING_B) sysPos = (float)posB / (RATIO * (float)SIGN_B);
+  else if (currentState == FOLLOWING_C) sysPos = (float)posC / (RATIO * (float)SIGN_C);
+
+  targetA = (long)(sysPos);
+  targetB = (long)(sysPos * RATIO * (float)SIGN_B);
+  targetC = (long)(sysPos * RATIO * (float)SIGN_C);
+
+  // ---- 4. ERROR -> CORRECTION ----
+  // The master is never driven - it IS the input.
+  long errA = targetA - posA;
   long errB = targetB - posB;
   long errC = targetC - posC;
 
-  long cmdB = 0, cmdC = 0;
+  long cmdA = 0, cmdB = 0, cmdC = 0;
 
-  if (labs(errB) > TOL) {
+  if (DRIVE_A && currentState != FOLLOWING_A && labs(errA) > TOL_A) {
+    cmdA = (long)((float)errA * GAIN * (float)STEP_SIGN_A);
+    if (cmdA >  MAX_STEP_A) cmdA =  MAX_STEP_A;
+    if (cmdA < -MAX_STEP_A) cmdA = -MAX_STEP_A;
+  }
+
+  if (currentState != FOLLOWING_B && labs(errB) > TOL) {
     cmdB = (long)((float)errB * GAIN * (float)STEP_SIGN_B);
     if (cmdB >  MAX_STEP) cmdB =  MAX_STEP;
     if (cmdB < -MAX_STEP) cmdB = -MAX_STEP;
   }
 
-  if (labs(errC) > TOL) {
+  if (currentState != FOLLOWING_C && labs(errC) > TOL) {
     cmdC = (long)((float)errC * GAIN * (float)STEP_SIGN_C);
     if (cmdC >  MAX_STEP) cmdC =  MAX_STEP;
     if (cmdC < -MAX_STEP) cmdC = -MAX_STEP;
   }
 
-  // ---- 4. DRIVE ----
-  if (cmdB != 0 || cmdC != 0) {
-    digitalWrite(ENA2_PIN, LOW);
-    digitalWrite(ENA3_PIN, LOW);
-    driveMotorsSimultaneously('B', 'C', cmdB, cmdC);
-    lastChangeTime = millis();
+  // ---- 5. ENABLES - a motor is held ONLY while it is being corrected ----
+  // Everything else is released, so any shaft can be turned by hand.
+  digitalWrite(ENA1_PIN, (cmdA != 0) ? LOW : HIGH);
+  digitalWrite(ENA2_PIN, (cmdB != 0) ? LOW : HIGH);
+  digitalWrite(ENA3_PIN, (cmdC != 0) ? LOW : HIGH);
+
+  if (cmdA != 0 || cmdB != 0 || cmdC != 0) {
+    delayMicroseconds(50);            // let the driver wake before pulsing
   }
 
-  // ---- 5. RELEASE ONLY WHEN BOTH WHEELS ARE ON TARGET ----
-  if (labs(errB) <= TOL && labs(errC) <= TOL &&
-      (millis() - lastChangeTime > TIMEOUT_MS)) {
-    allEnablesHigh();
+  // ---- 6. DRIVE ----
+  if (cmdB != 0 || cmdC != 0) driveMotorsSimultaneously('B', 'C', cmdB, cmdC);
+  if (cmdA != 0)              driveMotor('A', cmdA);
+
+  // ---- 7. RELEASE THE MASTER WHEN IT GOES STILL ----
+  if (currentState != IDLE && (millis() - lastChangeTime > TIMEOUT_MS)) {
+    currentState = IDLE;
   }
+
+  lastCmdA = cmdA;
+  lastCmdB = cmdB;
+  lastCmdC = cmdC;
 }
 
 // ---------- MOTOR DRIVE ----------
@@ -283,10 +362,12 @@ void driveMotor(char motor, long steps) {
   else { htim = &htim8; dirPin = DIR3_PIN; }
 
   digitalWrite(dirPin, (steps > 0) ? HIGH : LOW);
-  long absSteps = abs(steps);
+  long absSteps = labs(steps);
 
   HAL_TIM_PWM_Start(htim, TIM_CHANNEL_1);
-  for (long i = 0; i < absSteps; i++) delayMicroseconds(PWM_PERIOD_US);
+  uint32_t start = micros();
+  uint32_t runUs = (uint32_t)absSteps * PWM_PERIOD_US;
+  while ((micros() - start) < runUs) { }
   HAL_TIM_PWM_Stop(htim, TIM_CHANNEL_1);
 }
 
@@ -322,8 +403,8 @@ void driveMotorsSimultaneously(char motor1, char motor2, long steps1, long steps
     dirPin2 = DIR3_PIN;
   }
   
-  long absSteps1 = abs(steps1);
-  long absSteps2 = abs(steps2);
+  long absSteps1 = labs(steps1);
+  long absSteps2 = labs(steps2);
 
   // Set direction only for the motor that is actually moving
   if (absSteps1 > 0) digitalWrite(dirPin1, (steps1 > 0) ? HIGH : LOW);
